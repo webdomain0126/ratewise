@@ -6,6 +6,21 @@
 //! `burst` tokens. When the bucket is empty, [`RateLimiter::acquire`] **waits**
 //! until a token is ready instead of failing.
 //!
+//! Most people use [`Client`], which does the waiting for you: it allows at
+//! most `concurrency` requests at the same time per host (default 4), and at
+//! most `per_second` new requests per host (default 10, burst 20).
+//!
+//! ```no_run
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> Result<(), ratewise::Error> {
+//! let client = ratewise::Client::new();
+//! let response = client.get("https://api.github.com/users/webdomain0126").await?;
+//! println!("{} {}", response.status(), response.text());
+//! # Ok(()) }
+//! ```
+//!
+//! The limiter can also be used on its own:
+//!
 //! ```
 //! use ratewise::{Limits, RateLimiter};
 //!
@@ -20,5 +35,7 @@
 //! ```
 
 mod bucket;
+mod client;
 
 pub use bucket::{InvalidLimits, Limits, RateLimiter};
+pub use client::{Client, ClientBuilder, DEFAULT_CONCURRENCY, Error, Response};
