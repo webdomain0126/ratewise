@@ -1,0 +1,16 @@
+[package]
+name = "ratewise"
+version = "0.1.0"
+edition = "2024"
+description = "A polite HTTP rate limiter: per-host token buckets that wait instead of failing"
+license = "MIT"
+repository = "https://github.com/webdomain0126/ratewise"
+readme = "README.md"
+keywords = ["rate-limit", "token-bucket", "http", "async", "tokio"]
+categories = ["asynchronous", "network-programming"]
+
+[dependencies]
+tokio = { version = "1", features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "test-util"] }
