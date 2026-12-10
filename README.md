@@ -2,7 +2,7 @@
 
 A polite rate limiter for HTTP clients in Rust. Each host gets its own token bucket, and when the bucket is empty, `acquire` **waits** instead of failing.
 
-> Status: early (v0.1, milestone 3 of 5). Today: a per-host rate limiter, and an HTTP client with a per-host concurrency limit that retries `429`/`503` politely. Adaptive speed is on the way (see Roadmap).
+> Status: early (v0.1, milestone 4 of 5). Today: a per-host rate limiter, and an HTTP client with a per-host concurrency limit that retries `429`/`503` politely and can adapt its speed. The first release is next (see Roadmap).
 
 ## How it works
 
@@ -62,6 +62,27 @@ let client = ratewise::Client::builder()
     .build()?;
 ```
 
+## Adaptive speed (optional)
+
+Don't know the right limit for a host? Turn on adaptive mode and ratewise finds it by itself, with **AIMD** ("add slowly, cut fast", the idea TCP uses to avoid traffic jams):
+
+```rust
+let client = ratewise::Client::builder()
+    .limits(ratewise::Limits::new(10.0, 20).unwrap())
+    .adaptive(true)
+    .build()?;
+```
+
+With a limit of 10 per second:
+
+- a `429`/`503` **halves** the host's speed: 10 → 5 → 2.5 ...
+- every **10 OK answers** raise it by one step (a tenth of the limit): 5 → 6 → 7 ...
+- it never goes **above** your limit (10) or **below** a tenth of it (1), so it stays polite and never stops;
+- many `429`s arriving together count as **one** "slow down" (the speed is cut at most once per second);
+- server errors like `500` count neither way.
+
+Each host adapts on its own. `client.current_rate(url)` shows a host's speed right now. Adaptive mode is off by default: without it, the speed is always exactly your limit.
+
 For POST, headers or a body, start with `client.request(method, url)?`, finish it with reqwest's builder, and send it with `client.execute(request)`.
 
 **Rate vs concurrency.** The rate limit decides how many requests may *start* each second. The concurrency limit decides how many may be *running* at the same moment, which matters when a host answers slowly: without it, requests pile up on a struggling server.
@@ -94,8 +115,9 @@ Share one `Client` or `RateLimiter` (in an `Arc`) between every task that calls 
 - [x] **M1** Per-host token bucket rate limiter
 - [x] **M2** HTTP client on top of `reqwest`, with a per-host concurrency limit
 - [x] **M3** `429`/`503` handling: honour `Retry-After`, retry with backoff and jitter
-- [ ] **M4** Adaptive rate (AIMD): speed up slowly while requests succeed, slow down after a `429`
+- [x] **M4** Adaptive rate (AIMD): speed up slowly while requests succeed, slow down after a `429`
 - [ ] **M5** `tracing` logs, examples, docs, release
+- [ ] **Later (v0.2)** Read `X-RateLimit-Remaining`-style headers to slow down *before* a `429`
 
 ## Limitations (today)
 

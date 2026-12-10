@@ -82,7 +82,44 @@ struct Bucket {
     /// Nobody may start a request to this host before this moment
     /// (set when the host answers 429/503 with "wait").
     paused_until: Option<Instant>,
+    /// This host's current speed in requests per second. Always the limit
+    /// unless adaptive mode has slowed it down.
+    rate: f64,
+    /// OK answers since the speed last went up (adaptive mode).
+    ok_count: u32,
+    /// When the speed was last cut (adaptive mode), so one burst of 429s
+    /// counts as one "slow down".
+    last_cut: Option<Instant>,
 }
+
+impl Bucket {
+    fn new(limits: Limits, now: Instant) -> Self {
+        Self {
+            tokens: f64::from(limits.burst),
+            updated: now,
+            paused_until: None,
+            rate: limits.per_second,
+            ok_count: 0,
+            last_cut: None,
+        }
+    }
+
+    /// Adds the tokens that refilled since the last update, at the current
+    /// speed, but never above the bucket's size.
+    fn refill(&mut self, burst: f64, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.updated).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * self.rate).min(burst);
+        self.updated = now;
+    }
+}
+
+/// Adaptive mode: OK answers in a row before the speed goes up one step.
+pub const ADAPTIVE_OKS_PER_STEP: u32 = 10;
+/// Adaptive mode: the speed never goes below `limit / ADAPTIVE_FLOOR_DIVISOR`,
+/// and goes up by that same amount each step.
+pub const ADAPTIVE_FLOOR_DIVISOR: f64 = 10.0;
+/// Adaptive mode: the speed is cut at most once in this time.
+pub const ADAPTIVE_CUT_COOLDOWN: Duration = Duration::from_secs(1);
 
 /// Limits requests per host with a token bucket for each host.
 ///
@@ -91,16 +128,109 @@ struct Bucket {
 #[derive(Debug)]
 pub struct RateLimiter {
     limits: Limits,
+    adaptive: bool,
     buckets: Mutex<HashMap<String, Bucket>>,
 }
 
 impl RateLimiter {
-    /// A limiter where every host gets the same `limits`.
+    /// A limiter where every host gets the same `limits`, always.
     pub fn new(limits: Limits) -> Self {
         Self {
             limits,
+            adaptive: false,
             buckets: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// A limiter that adapts each host's speed (AIMD: "add slowly, cut fast").
+    ///
+    /// Each host starts at `limits.per_second()`, which is also its top
+    /// speed. [`record_slow_down`](Self::record_slow_down) halves the speed
+    /// (at most once per second), and every 10 calls to
+    /// [`record_ok`](Self::record_ok) raise it by a tenth of the limit. The
+    /// speed never drops below a tenth of the limit.
+    pub fn adaptive(limits: Limits) -> Self {
+        Self {
+            adaptive: true,
+            ..Self::new(limits)
+        }
+    }
+
+    /// Whether this limiter adapts its speed.
+    pub fn is_adaptive(&self) -> bool {
+        self.adaptive
+    }
+
+    /// The speed `host` is limited to right now, in requests per second.
+    pub fn current_rate(&self, host: &str) -> f64 {
+        let buckets = self.lock();
+        buckets
+            .get(host)
+            .map_or(self.limits.per_second, |bucket| bucket.rate)
+    }
+
+    /// Tells the limiter `host` answered normally. In adaptive mode, every
+    /// 10th OK answer raises the speed one step, up to the limit. Does
+    /// nothing in a fixed-speed limiter.
+    pub fn record_ok(&self, host: &str) {
+        if !self.adaptive {
+            return;
+        }
+        let now = Instant::now();
+        let limit = self.limits.per_second;
+        let burst = f64::from(self.limits.burst);
+        let mut buckets = self.lock();
+        let bucket = Self::bucket(&mut buckets, host, self.limits, now);
+        if bucket.rate >= limit {
+            return; // already at full speed
+        }
+        bucket.ok_count += 1;
+        if bucket.ok_count >= ADAPTIVE_OKS_PER_STEP {
+            bucket.refill(burst, now); // count the time so far at the old speed
+            bucket.rate = (bucket.rate + limit / ADAPTIVE_FLOOR_DIVISOR).min(limit);
+            bucket.ok_count = 0;
+        }
+    }
+
+    /// Tells the limiter `host` said "slow down" (`429`/`503`). In adaptive
+    /// mode this halves the speed, but at most once per second and never
+    /// below a tenth of the limit. Does nothing in a fixed-speed limiter.
+    pub fn record_slow_down(&self, host: &str) {
+        if !self.adaptive {
+            return;
+        }
+        let now = Instant::now();
+        let floor = self.limits.per_second / ADAPTIVE_FLOOR_DIVISOR;
+        let burst = f64::from(self.limits.burst);
+        let mut buckets = self.lock();
+        let bucket = Self::bucket(&mut buckets, host, self.limits, now);
+        bucket.ok_count = 0;
+        let cooling_down = bucket
+            .last_cut
+            .is_some_and(|cut| now.saturating_duration_since(cut) < ADAPTIVE_CUT_COOLDOWN);
+        if cooling_down {
+            return; // part of the same "slow down" we already reacted to
+        }
+        bucket.refill(burst, now); // count the time so far at the old speed
+        bucket.rate = (bucket.rate / 2.0).max(floor);
+        bucket.last_cut = Some(now);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Bucket>> {
+        self.buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn bucket<'a>(
+        buckets: &'a mut HashMap<String, Bucket>,
+        host: &str,
+        limits: Limits,
+        now: Instant,
+    ) -> &'a mut Bucket {
+        buckets
+            .entry(host.to_string())
+            .or_insert_with(|| Bucket::new(limits, now))
     }
 
     /// The limits every host uses.
@@ -126,22 +256,12 @@ impl RateLimiter {
     /// must wait before using it (zero if a token was ready).
     fn reserve(&self, host: &str, now: Instant) -> Duration {
         let burst = f64::from(self.limits.burst);
-        let rate = self.limits.per_second;
-
-        let mut buckets = self
-            .buckets
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let bucket = buckets.entry(host.to_string()).or_insert(Bucket {
-            tokens: burst,
-            updated: now,
-            paused_until: None,
-        });
+        let mut buckets = self.lock();
+        let bucket = Self::bucket(&mut buckets, host, self.limits, now);
 
         // Refill for the time that passed, but never above the bucket's size.
-        let elapsed = now.saturating_duration_since(bucket.updated).as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * rate).min(burst);
-        bucket.updated = now;
+        bucket.refill(burst, now);
+        let rate = bucket.rate;
 
         // Spend one token. If that makes the count negative, the caller waits
         // for the missing amount to refill. Later callers queue behind it.
@@ -169,16 +289,8 @@ impl RateLimiter {
     pub fn pause(&self, host: &str, duration: Duration) {
         let now = Instant::now();
         let until = now + duration;
-        let burst = f64::from(self.limits.burst);
-        let mut buckets = self
-            .buckets
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let bucket = buckets.entry(host.to_string()).or_insert(Bucket {
-            tokens: burst,
-            updated: now,
-            paused_until: None,
-        });
+        let mut buckets = self.lock();
+        let bucket = Self::bucket(&mut buckets, host, self.limits, now);
         if bucket.paused_until.is_none_or(|current| until > current) {
             bucket.paused_until = Some(until);
         }
@@ -315,5 +427,116 @@ mod tests {
         let start = Instant::now();
         limiter.acquire("h").await;
         assert_eq!(ms_since(start), 3000);
+    }
+
+    // ---- adaptive mode (M4) ----
+
+    fn adaptive_10() -> RateLimiter {
+        RateLimiter::adaptive(Limits::new(10.0, 1).unwrap())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fixed_limiter_ignores_ok_and_slow_down() {
+        let limiter = RateLimiter::new(Limits::default());
+        limiter.record_slow_down("h");
+        assert_eq!(limiter.current_rate("h"), 10.0);
+        assert!(!limiter.is_adaptive());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_down_halves_the_speed() {
+        let limiter = adaptive_10();
+        assert_eq!(limiter.current_rate("h"), 10.0);
+        limiter.record_slow_down("h");
+        assert_eq!(limiter.current_rate("h"), 5.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn many_429s_at_once_cut_only_once() {
+        let limiter = adaptive_10();
+        for _ in 0..5 {
+            limiter.record_slow_down("h");
+        }
+        assert_eq!(limiter.current_rate("h"), 5.0);
+
+        // A second later, a new 429 is a new "slow down".
+        tokio::time::advance(Duration::from_secs(1)).await;
+        limiter.record_slow_down("h");
+        assert_eq!(limiter.current_rate("h"), 2.5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn speed_never_drops_below_a_tenth_of_the_limit() {
+        let limiter = adaptive_10();
+        for _ in 0..10 {
+            limiter.record_slow_down("h");
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(limiter.current_rate("h"), 1.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ten_oks_raise_the_speed_one_step_up_to_the_limit() {
+        let limiter = adaptive_10();
+        limiter.record_slow_down("h"); // 10 -> 5
+        for _ in 0..9 {
+            limiter.record_ok("h");
+        }
+        assert_eq!(limiter.current_rate("h"), 5.0, "9 OKs are not enough");
+        limiter.record_ok("h");
+        assert_eq!(limiter.current_rate("h"), 6.0);
+
+        for _ in 0..1000 {
+            limiter.record_ok("h");
+        }
+        assert_eq!(limiter.current_rate("h"), 10.0, "never above the limit");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_step_stops_exactly_at_the_limit() {
+        let limiter = adaptive_10();
+        limiter.record_slow_down("h"); // 5
+        tokio::time::advance(Duration::from_secs(1)).await;
+        limiter.record_slow_down("h"); // 2.5: steps go 3.5, 4.5 ... 9.5, then 10.5?
+        for _ in 0..70 {
+            limiter.record_ok("h");
+        }
+        assert_eq!(limiter.current_rate("h"), 9.5);
+        for _ in 0..10 {
+            limiter.record_ok("h");
+        }
+        assert_eq!(limiter.current_rate("h"), 10.0, "capped, not 10.5");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_down_resets_the_ok_count() {
+        let limiter = adaptive_10();
+        limiter.record_slow_down("h"); // 5
+        for _ in 0..9 {
+            limiter.record_ok("h");
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        limiter.record_slow_down("h"); // 2.5, count back to 0
+        limiter.record_ok("h");
+        assert_eq!(limiter.current_rate("h"), 2.5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slower_speed_really_spaces_requests_out() {
+        let limiter = adaptive_10(); // burst 1
+        limiter.acquire("h").await; // bucket empty
+        limiter.record_slow_down("h"); // 10/s -> 5/s
+
+        let start = Instant::now();
+        limiter.acquire("h").await;
+        assert_eq!(ms_since(start), 200, "1 token at 5/s = 200 ms");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adaptive_speed_is_per_host() {
+        let limiter = adaptive_10();
+        limiter.record_slow_down("a");
+        assert_eq!(limiter.current_rate("a"), 5.0);
+        assert_eq!(limiter.current_rate("b"), 10.0);
     }
 }

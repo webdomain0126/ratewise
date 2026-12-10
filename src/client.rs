@@ -103,6 +103,7 @@ pub struct ClientBuilder {
     max_retries: u32,
     max_wait: Duration,
     backoff_base: Duration,
+    adaptive: bool,
 }
 
 impl ClientBuilder {
@@ -138,6 +139,15 @@ impl ClientBuilder {
         self
     }
 
+    /// Adapt each host's speed (default: off). On: a `429`/`503` halves the
+    /// host's speed and every 10 OK answers raise it a step, always staying
+    /// between a tenth of `limits` and `limits`. Off: the speed is always
+    /// exactly `limits`.
+    pub fn adaptive(mut self, adaptive: bool) -> Self {
+        self.adaptive = adaptive;
+        self
+    }
+
     /// Use your own `reqwest::Client` (for timeouts, proxies, headers...).
     pub fn http_client(mut self, http: reqwest::Client) -> Self {
         self.http = Some(http);
@@ -151,7 +161,11 @@ impl ClientBuilder {
         }
         Ok(Client {
             http: self.http.unwrap_or_default(),
-            limiter: RateLimiter::new(self.limits),
+            limiter: if self.adaptive {
+                RateLimiter::adaptive(self.limits)
+            } else {
+                RateLimiter::new(self.limits)
+            },
             concurrency: self.concurrency,
             slots: Mutex::new(HashMap::new()),
             max_retries: self.max_retries,
@@ -202,6 +216,7 @@ impl Client {
             max_retries: DEFAULT_MAX_RETRIES,
             max_wait: DEFAULT_MAX_WAIT,
             backoff_base: DEFAULT_BACKOFF_BASE,
+            adaptive: false,
         }
     }
 
@@ -252,8 +267,13 @@ impl Client {
             let response = self.send_once(&key, request).await?;
 
             if !retry::is_retryable(response.status) {
+                if is_ok_for_speed(response.status) {
+                    self.limiter.record_ok(&key);
+                }
                 return Ok(response);
             }
+            // The host said "slow down" (adaptive mode lowers the speed).
+            self.limiter.record_slow_down(&key);
             let Some(spare) = spare else {
                 return Ok(response); // out of retries, or body cannot be resent
             };
@@ -268,6 +288,16 @@ impl Client {
             attempt += 1;
             next = Some(spare);
         }
+    }
+
+    /// This host's current speed in requests per second: the limit, or lower
+    /// if adaptive mode has slowed it down. Takes a URL or a "host:port" key.
+    pub fn current_rate(&self, url: &str) -> f64 {
+        let key = parse_url(url)
+            .ok()
+            .and_then(|u| host_key(&u).ok())
+            .unwrap_or_else(|| url.to_string());
+        self.limiter.current_rate(&key)
     }
 
     /// One attempt: wait for a slot and a token, send, read the whole body.
@@ -305,6 +335,12 @@ impl Client {
 }
 
 /// Parses and checks a URL: it must be http(s) and have a host.
+/// Answers that count as "the host is fine" for adaptive speed: anything
+/// below 500 except 429. Server errors (500, 502...) count neither way.
+fn is_ok_for_speed(status: StatusCode) -> bool {
+    status.as_u16() < 500 && status != StatusCode::TOO_MANY_REQUESTS
+}
+
 fn parse_url(raw: &str) -> Result<Url, Error> {
     let url = Url::parse(raw).map_err(|_| Error::InvalidUrl(raw.to_string()))?;
     host_key(&url)?;
@@ -624,5 +660,80 @@ mod tests {
             start.elapsed()
         );
         assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+    }
+
+    // ---- adaptive mode (M4) ----
+
+    fn adaptive_client() -> Client {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        Client::builder()
+            .http_client(http)
+            .limits(Limits::new(100.0, 100).unwrap())
+            .adaptive(true)
+            .max_retries(0)
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn adaptive_client_slows_down_after_429_and_speeds_up_after_oks() {
+        // First call: 429. Then always 200.
+        let (url, _calls) = flaky(429, None, 1).await;
+        let client = adaptive_client();
+        assert_eq!(client.current_rate(&url), 100.0);
+
+        let resp = client.get(&url).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(client.current_rate(&url), 50.0);
+
+        for _ in 0..10 {
+            client.get(&url).await.unwrap();
+        }
+        assert_eq!(client.current_rate(&url), 60.0);
+    }
+
+    #[tokio::test]
+    async fn adaptive_is_off_by_default() {
+        let (url, _calls) = flaky(429, None, 1).await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = Client::builder()
+            .http_client(http)
+            .max_retries(0)
+            .build()
+            .unwrap();
+
+        client.get(&url).await.unwrap();
+        assert_eq!(client.current_rate(&url), 10.0);
+    }
+
+    #[tokio::test]
+    async fn server_errors_do_not_count_as_ok() {
+        let (url, _calls) = flaky(500, None, usize::MAX).await;
+        let client = adaptive_client();
+        client
+            .limiter
+            .record_slow_down(&host_key(&parse_url(&url).unwrap()).unwrap());
+        assert_eq!(client.current_rate(&url), 50.0);
+
+        for _ in 0..20 {
+            client.get(&url).await.unwrap();
+        }
+        assert_eq!(client.current_rate(&url), 50.0, "500s must not speed it up");
+    }
+
+    #[test]
+    fn which_answers_count_as_ok() {
+        for code in [200, 201, 301, 404] {
+            assert!(
+                is_ok_for_speed(StatusCode::from_u16(code).unwrap()),
+                "{code}"
+            );
+        }
+        for code in [429, 500, 502, 503] {
+            assert!(
+                !is_ok_for_speed(StatusCode::from_u16(code).unwrap()),
+                "{code}"
+            );
+        }
     }
 }
