@@ -187,7 +187,9 @@ impl RateLimiter {
         bucket.ok_count += 1;
         if bucket.ok_count >= ADAPTIVE_OKS_PER_STEP {
             bucket.refill(burst, now); // count the time so far at the old speed
+            let old = bucket.rate;
             bucket.rate = (bucket.rate + limit / ADAPTIVE_FLOOR_DIVISOR).min(limit);
+            tracing::debug!(host = %host, from = old, to = bucket.rate, "speeding up");
             bucket.ok_count = 0;
         }
     }
@@ -212,7 +214,14 @@ impl RateLimiter {
             return; // part of the same "slow down" we already reacted to
         }
         bucket.refill(burst, now); // count the time so far at the old speed
+        let old = bucket.rate;
         bucket.rate = (bucket.rate / 2.0).max(floor);
+        tracing::info!(
+            host = %host,
+            from = old,
+            to = bucket.rate,
+            "host said slow down: cutting speed"
+        );
         bucket.last_cut = Some(now);
     }
 
@@ -248,6 +257,11 @@ impl RateLimiter {
     pub async fn acquire(&self, host: &str) {
         let wait = self.reserve(host, Instant::now());
         if !wait.is_zero() {
+            tracing::debug!(
+                host = %host,
+                wait_ms = wait.as_millis() as u64,
+                "waiting for rate limit"
+            );
             tokio::time::sleep(wait).await;
         }
     }
@@ -293,6 +307,7 @@ impl RateLimiter {
         let bucket = Self::bucket(&mut buckets, host, self.limits, now);
         if bucket.paused_until.is_none_or(|current| until > current) {
             bucket.paused_until = Some(until);
+            tracing::debug!(host = %host, pause_ms = duration.as_millis() as u64, "pausing host");
         }
     }
 }

@@ -275,15 +275,36 @@ impl Client {
             // The host said "slow down" (adaptive mode lowers the speed).
             self.limiter.record_slow_down(&key);
             let Some(spare) = spare else {
-                return Ok(response); // out of retries, or body cannot be resent
+                tracing::warn!(
+                    host = %key,
+                    status = response.status.as_u16(),
+                    attempts = attempt + 1,
+                    "no retry left (or body cannot be resent): returning the answer"
+                );
+                return Ok(response);
             };
             let wait = match retry::retry_after(&response.headers, SystemTime::now()) {
-                Some(wait) if wait > self.max_wait => return Ok(response),
+                Some(wait) if wait > self.max_wait => {
+                    tracing::warn!(
+                        host = %key,
+                        retry_after_s = wait.as_secs(),
+                        max_wait_s = self.max_wait.as_secs(),
+                        "Retry-After is longer than max_wait: not retrying"
+                    );
+                    return Ok(response);
+                }
                 Some(wait) => wait,
                 None => retry::backoff_with_jitter(self.backoff_base, attempt),
             };
 
             // The host said "slow down": everyone calling it waits, not just us.
+            tracing::info!(
+                host = %key,
+                status = response.status.as_u16(),
+                retry = attempt + 1,
+                wait_ms = wait.as_millis() as u64,
+                "host said slow down: retrying"
+            );
             self.limiter.pause(&key, wait);
             attempt += 1;
             next = Some(spare);

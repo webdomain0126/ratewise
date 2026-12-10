@@ -2,12 +2,12 @@
 name = "ratewise"
 version = "0.1.0"
 edition = "2024"
-description = "A polite HTTP rate limiter: per-host token buckets that wait instead of failing"
+description = "A polite HTTP client for Rust: per-host rate limits that wait instead of failing, Retry-After aware retries, and adaptive speed"
 license = "MIT"
 repository = "https://github.com/webdomain0126/ratewise"
 readme = "README.md"
 keywords = ["rate-limit", "token-bucket", "http", "async", "tokio"]
-categories = ["asynchronous", "network-programming"]
+categories = ["asynchronous", "network-programming", "web-programming::http-client"]
 
 [dependencies]
 bytes = "1"
@@ -15,7 +15,9 @@ getrandom = "0.4"
 httpdate = "1"
 reqwest = "0.13"
 tokio = { version = "1", features = ["sync", "time"] }
+tracing = "0.1"
 
 [dev-dependencies]
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "test-util"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

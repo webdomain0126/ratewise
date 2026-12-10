@@ -19,6 +19,18 @@
 //! # Ok(()) }
 //! ```
 //!
+//! The client also handles "slow down" answers: on `429`/`503` it honours
+//! `Retry-After` (or backs off with jitter), pauses the host for everyone,
+//! and retries up to 3 times. With [`ClientBuilder::adaptive`] it also finds
+//! a good speed by itself (AIMD: add slowly, cut fast).
+//!
+//! # Logs
+//!
+//! ratewise writes [`tracing`](https://docs.rs/tracing) events (waits,
+//! retries, speed changes). They cost nothing unless your program installs a
+//! subscriber, for example `tracing-subscriber` with
+//! `RUST_LOG=ratewise=debug`.
+//!
 //! The limiter can also be used on its own:
 //!
 //! ```
