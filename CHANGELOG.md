@@ -2,7 +2,7 @@
 
 All notable changes to ratewise are listed here.
 
-## [0.1.0] - unreleased
+## [0.1.0] - 2026-12-10
 
 First release.
 
