@@ -19,5 +19,7 @@ First release.
 - Adaptive speed (AIMD), off by default: halves a host's speed after a
   `429`/`503`, raises it a step after every 10 OK answers, and stays between
   a tenth of the limit and the limit.
+- A default `User-Agent: ratewise/0.1.0` header (only when ratewise makes
+  the HTTP client itself).
 - `tracing` logs for waits, retries and speed changes.
 - Examples: `basic` and `adaptive`.

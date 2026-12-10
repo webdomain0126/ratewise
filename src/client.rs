@@ -17,6 +17,16 @@ use crate::{Limits, RateLimiter};
 /// How many requests may run at the same time per host, by default.
 pub const DEFAULT_CONCURRENCY: usize = 4;
 
+/// The `User-Agent` header ratewise sends by default, like `ratewise/0.1.0`.
+/// Polite clients say who they are, and some APIs (GitHub, for example)
+/// refuse requests without one.
+pub const USER_AGENT: &str = concat!("ratewise/", env!("CARGO_PKG_VERSION"));
+
+/// The `reqwest` client used when you do not bring your own.
+fn default_http() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().user_agent(USER_AGENT)
+}
+
 /// What can go wrong when sending a request.
 #[derive(Debug)]
 pub enum Error {
@@ -149,18 +159,25 @@ impl ClientBuilder {
     }
 
     /// Use your own `reqwest::Client` (for timeouts, proxies, headers...).
+    /// It is used as it is: set your own `User-Agent` on it, because
+    /// ratewise's default one ([`USER_AGENT`]) is only added to the client
+    /// ratewise makes itself.
     pub fn http_client(mut self, http: reqwest::Client) -> Self {
         self.http = Some(http);
         self
     }
 
-    /// Builds the client. Fails only if concurrency is 0.
+    /// Builds the client. Fails if concurrency is 0, or (very rarely) if the
+    /// default HTTP client cannot start, for example without TLS support.
     pub fn build(self) -> Result<Client, Error> {
         if self.concurrency == 0 {
             return Err(Error::InvalidConcurrency);
         }
         Ok(Client {
-            http: self.http.unwrap_or_default(),
+            http: match self.http {
+                Some(http) => http,
+                None => default_http().build()?,
+            },
             limiter: if self.adaptive {
                 RateLimiter::adaptive(self.limits)
             } else {
@@ -204,7 +221,7 @@ impl Client {
     pub fn new() -> Self {
         Self::builder()
             .build()
-            .expect("default concurrency is valid")
+            .expect("the default HTTP client could not start")
     }
 
     /// Start building a client with custom limits.
@@ -756,5 +773,59 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    // ---- User-Agent ----
+
+    /// A server that answers with the User-Agent it received.
+    async fn echo_user_agent() -> String {
+        let app = Router::new().route(
+            "/",
+            get(|headers: axum::http::HeaderMap| async move {
+                headers
+                    .get("user-agent")
+                    .map(|v| v.to_str().unwrap().to_string())
+                    .unwrap_or_else(|| "(none)".to_string())
+            }),
+        );
+        format!("{}/", serve(app).await)
+    }
+
+    #[test]
+    fn user_agent_is_ratewise_and_its_version() {
+        assert_eq!(
+            USER_AGENT,
+            format!("ratewise/{}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    #[tokio::test]
+    async fn default_client_sends_the_ratewise_user_agent() {
+        let url = echo_user_agent().await;
+        // The same client ratewise makes by default, minus system proxies.
+        let http = default_http().no_proxy().build().unwrap();
+        let client = Client::builder().http_client(http).build().unwrap();
+
+        let resp = client.get(&url).await.unwrap();
+        assert_eq!(resp.text(), USER_AGENT);
+    }
+
+    #[tokio::test]
+    async fn your_own_http_client_keeps_its_user_agent() {
+        let url = echo_user_agent().await;
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .user_agent("my-app/2.0")
+            .build()
+            .unwrap();
+        let client = Client::builder().http_client(http).build().unwrap();
+
+        let resp = client.get(&url).await.unwrap();
+        assert_eq!(resp.text(), "my-app/2.0");
+    }
+
+    #[test]
+    fn client_new_builds() {
+        let _client = Client::new();
     }
 }

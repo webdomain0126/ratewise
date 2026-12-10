@@ -54,5 +54,5 @@ pub use bucket::{
     ADAPTIVE_CUT_COOLDOWN, ADAPTIVE_FLOOR_DIVISOR, ADAPTIVE_OKS_PER_STEP, InvalidLimits, Limits,
     RateLimiter,
 };
-pub use client::{Client, ClientBuilder, DEFAULT_CONCURRENCY, Error, Response};
+pub use client::{Client, ClientBuilder, DEFAULT_CONCURRENCY, Error, Response, USER_AGENT};
 pub use retry::{BACKOFF_CAP, DEFAULT_BACKOFF_BASE, DEFAULT_MAX_RETRIES, DEFAULT_MAX_WAIT};

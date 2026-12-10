@@ -85,6 +85,8 @@ Each host adapts on its own. `client.current_rate(url)` shows a host's speed rig
 
 For POST, headers or a body, start with `client.request(method, url)?`, finish it with reqwest's builder, and send it with `client.execute(request)`.
 
+**Who is calling?** Requests say `User-Agent: ratewise/0.1.0`, because polite clients say who they are (and APIs like GitHub refuse requests without it). If you bring your own `reqwest::Client` with `.http_client(...)`, set your own `User-Agent` on it.
+
 **Rate vs concurrency.** The rate limit decides how many requests may *start* each second. The concurrency limit decides how many may be *running* at the same moment, which matters when a host answers slowly: without it, requests pile up on a struggling server.
 
 ## Example: just the limiter
