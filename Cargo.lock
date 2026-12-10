@@ -872,6 +872,8 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
+ "getrandom 0.4.4",
+ "httpdate",
  "reqwest",
  "tokio",
 ]

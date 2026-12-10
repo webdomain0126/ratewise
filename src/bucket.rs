@@ -79,6 +79,9 @@ struct Bucket {
     tokens: f64,
     /// When `tokens` was last brought up to date.
     updated: Instant,
+    /// Nobody may start a request to this host before this moment
+    /// (set when the host answers 429/503 with "wait").
+    paused_until: Option<Instant>,
 }
 
 /// Limits requests per host with a token bucket for each host.
@@ -132,6 +135,7 @@ impl RateLimiter {
         let bucket = buckets.entry(host.to_string()).or_insert(Bucket {
             tokens: burst,
             updated: now,
+            paused_until: None,
         });
 
         // Refill for the time that passed, but never above the bucket's size.
@@ -142,10 +146,41 @@ impl RateLimiter {
         // Spend one token. If that makes the count negative, the caller waits
         // for the missing amount to refill. Later callers queue behind it.
         bucket.tokens -= 1.0;
-        if bucket.tokens >= 0.0 {
+        let token_wait = if bucket.tokens >= 0.0 {
             Duration::ZERO
         } else {
             Duration::from_secs_f64(-bucket.tokens / rate)
+        };
+
+        // If the host asked everyone to wait, wait at least until then.
+        let pause_wait = bucket
+            .paused_until
+            .map(|until| until.saturating_duration_since(now))
+            .unwrap_or(Duration::ZERO);
+
+        token_wait.max(pause_wait)
+    }
+
+    /// Makes every new request to `host` wait at least `duration` from now,
+    /// for example after the host answered `429` with `Retry-After`.
+    ///
+    /// A longer pause replaces a shorter one; a shorter one never cuts an
+    /// existing pause short. Requests already waiting keep their own wait.
+    pub fn pause(&self, host: &str, duration: Duration) {
+        let now = Instant::now();
+        let until = now + duration;
+        let burst = f64::from(self.limits.burst);
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let bucket = buckets.entry(host.to_string()).or_insert(Bucket {
+            tokens: burst,
+            updated: now,
+            paused_until: None,
+        });
+        if bucket.paused_until.is_none_or(|current| until > current) {
+            bucket.paused_until = Some(until);
         }
     }
 }
@@ -249,5 +284,36 @@ mod tests {
             finished.push(h.await.unwrap());
         }
         assert_eq!(finished, vec![100, 200, 300]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pause_makes_the_host_wait_even_with_tokens_left() {
+        let limiter = RateLimiter::new(Limits::default()); // bucket is full
+        limiter.pause("h", Duration::from_secs(2));
+
+        let start = Instant::now();
+        limiter.acquire("h").await;
+        assert_eq!(ms_since(start), 2000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pause_only_affects_its_own_host() {
+        let limiter = RateLimiter::new(Limits::default());
+        limiter.pause("a", Duration::from_secs(5));
+
+        let start = Instant::now();
+        limiter.acquire("b").await;
+        assert_eq!(ms_since(start), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shorter_pause_does_not_cut_a_longer_one() {
+        let limiter = RateLimiter::new(Limits::default());
+        limiter.pause("h", Duration::from_secs(3));
+        limiter.pause("h", Duration::from_secs(1));
+
+        let start = Instant::now();
+        limiter.acquire("h").await;
+        assert_eq!(ms_since(start), 3000);
     }
 }

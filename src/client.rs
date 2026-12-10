@@ -4,12 +4,14 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use reqwest::header::HeaderMap;
 use reqwest::{Method, StatusCode, Url};
 use tokio::sync::Semaphore;
 
+use crate::retry::{self, DEFAULT_BACKOFF_BASE, DEFAULT_MAX_RETRIES, DEFAULT_MAX_WAIT};
 use crate::{Limits, RateLimiter};
 
 /// How many requests may run at the same time per host, by default.
@@ -98,6 +100,9 @@ pub struct ClientBuilder {
     limits: Limits,
     concurrency: usize,
     http: Option<reqwest::Client>,
+    max_retries: u32,
+    max_wait: Duration,
+    backoff_base: Duration,
 }
 
 impl ClientBuilder {
@@ -110,6 +115,26 @@ impl ClientBuilder {
     /// Most requests running at the same time per host (default: 4).
     pub fn concurrency(mut self, concurrency: usize) -> Self {
         self.concurrency = concurrency;
+        self
+    }
+
+    /// How many times to retry after a `429` or `503` (default: 3). 0 = never.
+    pub fn max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
+    /// The longest wait accepted from `Retry-After` (default: 60 s). If the
+    /// host asks for longer, the `429`/`503` is returned instead of waiting.
+    pub fn max_wait(mut self, max_wait: Duration) -> Self {
+        self.max_wait = max_wait;
+        self
+    }
+
+    /// First backoff step when the host gives no `Retry-After` (default:
+    /// 500 ms). Each retry may wait up to twice as long, with random jitter.
+    pub fn backoff_base(mut self, backoff_base: Duration) -> Self {
+        self.backoff_base = backoff_base;
         self
     }
 
@@ -129,6 +154,9 @@ impl ClientBuilder {
             limiter: RateLimiter::new(self.limits),
             concurrency: self.concurrency,
             slots: Mutex::new(HashMap::new()),
+            max_retries: self.max_retries,
+            max_wait: self.max_wait,
+            backoff_base: self.backoff_base,
         })
     }
 }
@@ -145,6 +173,9 @@ pub struct Client {
     limiter: RateLimiter,
     concurrency: usize,
     slots: Mutex<HashMap<String, Arc<Semaphore>>>,
+    max_retries: u32,
+    max_wait: Duration,
+    backoff_base: Duration,
 }
 
 impl Default for Client {
@@ -168,6 +199,9 @@ impl Client {
             limits: Limits::default(),
             concurrency: DEFAULT_CONCURRENCY,
             http: None,
+            max_retries: DEFAULT_MAX_RETRIES,
+            max_wait: DEFAULT_MAX_WAIT,
+            backoff_base: DEFAULT_BACKOFF_BASE,
         }
     }
 
@@ -195,17 +229,57 @@ impl Client {
     }
 
     /// Sends a request after waiting for a free slot and a rate-limit token.
+    ///
+    /// If the host answers `429` or `503`, the whole host is paused (for its
+    /// `Retry-After`, or a random backoff if it gives none) and the request
+    /// is retried, up to `max_retries` times. The last answer is returned
+    /// if it still fails, or right away if `Retry-After` is above `max_wait`.
+    /// Requests whose body cannot be copied (streams) are sent only once.
     pub async fn execute(&self, request: reqwest::Request) -> Result<Response, Error> {
         let key = host_key(request.url())?;
+        let mut attempt: u32 = 0;
+        let mut next = Some(request);
 
+        loop {
+            let request = next.take().expect("a request is ready for every attempt");
+            // Keep a copy for a possible retry (not possible for streams).
+            let spare = if attempt < self.max_retries {
+                request.try_clone()
+            } else {
+                None
+            };
+
+            let response = self.send_once(&key, request).await?;
+
+            if !retry::is_retryable(response.status) {
+                return Ok(response);
+            }
+            let Some(spare) = spare else {
+                return Ok(response); // out of retries, or body cannot be resent
+            };
+            let wait = match retry::retry_after(&response.headers, SystemTime::now()) {
+                Some(wait) if wait > self.max_wait => return Ok(response),
+                Some(wait) => wait,
+                None => retry::backoff_with_jitter(self.backoff_base, attempt),
+            };
+
+            // The host said "slow down": everyone calling it waits, not just us.
+            self.limiter.pause(&key, wait);
+            attempt += 1;
+            next = Some(spare);
+        }
+    }
+
+    /// One attempt: wait for a slot and a token, send, read the whole body.
+    async fn send_once(&self, key: &str, request: reqwest::Request) -> Result<Response, Error> {
         // 1. Wait for a free table: at most `concurrency` running per host.
         let slot = self
-            .slot(&key)
+            .slot(key)
             .acquire_owned()
             .await
             .expect("semaphore is never closed");
-        // 2. Wait for a token: at most `per_second` starting per host.
-        self.limiter.acquire(&key).await;
+        // 2. Wait for a token (and any pause): at most `per_second` starting per host.
+        self.limiter.acquire(key).await;
 
         let response = self.http.execute(request).await?;
         let status = response.status();
@@ -403,5 +477,152 @@ mod tests {
             start.elapsed()
         );
         busy.await.unwrap();
+    }
+
+    /// A server that answers `failures` times with `status` (plus an optional
+    /// Retry-After), then 200. Returns its URL and a counter of calls.
+    async fn flaky(
+        status: u16,
+        retry_after: Option<&'static str>,
+        failures: usize,
+    ) -> (String, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let app = Router::new().route(
+            "/",
+            get(move || {
+                let c = c.clone();
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    let mut builder = axum::http::Response::builder();
+                    if n < failures {
+                        builder = builder.status(status);
+                        if let Some(ra) = retry_after {
+                            builder = builder.header("retry-after", ra);
+                        }
+                        builder.body(axum::body::Body::from("busy")).unwrap()
+                    } else {
+                        builder
+                            .status(200)
+                            .body(axum::body::Body::from("ok"))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        (format!("{}/", serve(app).await), calls)
+    }
+
+    fn retry_client(max_retries: u32) -> Client {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        Client::builder()
+            .http_client(http)
+            .max_retries(max_retries)
+            .backoff_base(Duration::from_millis(10))
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn retries_after_429_and_honours_retry_after() {
+        let (url, calls) = flaky(429, Some("1"), 1).await;
+        let client = retry_client(3);
+
+        let start = Instant::now();
+        let resp = client.get(&url).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            start.elapsed() >= Duration::from_secs(1),
+            "waited {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_503_with_backoff_when_no_retry_after() {
+        let (url, calls) = flaky(503, None, 2).await;
+        let client = retry_client(3);
+
+        let resp = client.get(&url).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn gives_up_after_max_retries_and_returns_the_last_answer() {
+        let (url, calls) = flaky(429, Some("0"), usize::MAX).await;
+        let client = retry_client(3);
+
+        let resp = client.get(&url).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "1 try + 3 retries");
+    }
+
+    #[tokio::test]
+    async fn too_long_retry_after_is_returned_instead_of_waited() {
+        let (url, calls) = flaky(429, Some("3600"), usize::MAX).await;
+        let client = retry_client(3);
+
+        let start = Instant::now();
+        let resp = client.get(&url).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn other_errors_are_not_retried() {
+        let (url, calls) = flaky(500, None, usize::MAX).await;
+        let client = retry_client(3);
+
+        let resp = client.get(&url).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_429_pauses_other_requests_to_the_same_host() {
+        // /busy answers 429 + Retry-After: 1 once; /other is always fine.
+        let busy_calls = Arc::new(AtomicUsize::new(0));
+        let b = busy_calls.clone();
+        let app = Router::new()
+            .route(
+                "/busy",
+                get(move || {
+                    let b = b.clone();
+                    async move {
+                        if b.fetch_add(1, Ordering::SeqCst) == 0 {
+                            axum::http::Response::builder()
+                                .status(429)
+                                .header("retry-after", "1")
+                                .body(axum::body::Body::from("slow down"))
+                                .unwrap()
+                        } else {
+                            axum::http::Response::builder()
+                                .status(200)
+                                .body(axum::body::Body::from("ok"))
+                                .unwrap()
+                        }
+                    }
+                }),
+            )
+            .route("/other", get(|| async { "ok" }));
+        let base = serve(app).await;
+        let client = Arc::new(retry_client(3));
+
+        let c = client.clone();
+        let busy_url = format!("{base}/busy");
+        let first = tokio::spawn(async move { c.get(&busy_url).await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(200)).await; // the 429 has arrived
+
+        let start = Instant::now();
+        client.get(&format!("{base}/other")).await.unwrap();
+        assert!(
+            start.elapsed() >= Duration::from_millis(600),
+            "same host should still be paused, waited {:?}",
+            start.elapsed()
+        );
+        assert_eq!(first.await.unwrap().status(), StatusCode::OK);
     }
 }

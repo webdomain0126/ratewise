@@ -2,7 +2,7 @@
 
 A polite rate limiter for HTTP clients in Rust. Each host gets its own token bucket, and when the bucket is empty, `acquire` **waits** instead of failing.
 
-> Status: early (v0.1, milestone 2 of 5). Today: a per-host rate limiter and an HTTP client with a per-host concurrency limit. `Retry-After` support and adaptive speed are on the way (see Roadmap).
+> Status: early (v0.1, milestone 3 of 5). Today: a per-host rate limiter, and an HTTP client with a per-host concurrency limit that retries `429`/`503` politely. Adaptive speed is on the way (see Roadmap).
 
 ## How it works
 
@@ -41,6 +41,27 @@ let client = Client::builder()
     .build()?;
 ```
 
+## When the host says "slow down"
+
+If a host answers `429 Too Many Requests` or `503 Service Unavailable`, the client:
+
+1. reads `Retry-After` (seconds like `120`, or a date) to know how long to wait;
+2. if there is no `Retry-After`, waits a random time with exponential backoff (up to 0.5 s, then 1 s, 2 s, ... capped at 30 s). The randomness ("jitter") stops many clients from all coming back at the same moment;
+3. **pauses the whole host**, so your other requests to it wait too, instead of hitting it again right away;
+4. retries, at most 3 times. If it still fails, you get the last `429`/`503` back as a normal response.
+
+If `Retry-After` asks for more than 60 seconds, the client does not wait: it returns the response so you can decide. Other errors (`500`, `404`, ...) are never retried. You can change the defaults:
+
+```rust
+use std::time::Duration;
+
+let client = ratewise::Client::builder()
+    .max_retries(5)                           // default 3; 0 turns retries off
+    .max_wait(Duration::from_secs(120))       // default 60 s
+    .backoff_base(Duration::from_millis(250)) // default 500 ms
+    .build()?;
+```
+
 For POST, headers or a body, start with `client.request(method, url)?`, finish it with reqwest's builder, and send it with `client.execute(request)`.
 
 **Rate vs concurrency.** The rate limit decides how many requests may *start* each second. The concurrency limit decides how many may be *running* at the same moment, which matters when a host answers slowly: without it, requests pile up on a struggling server.
@@ -63,6 +84,8 @@ Share one `Client` or `RateLimiter` (in an `Arc`) between every task that calls 
 - **Token bucket, not a fixed window.** A fixed "N per second" window can let up to 2N through around the edge of a second; a token bucket keeps the rate smooth while still allowing a burst.
 - **Reservations.** `acquire` takes its token immediately and sleeps only for the time until that token refills, so waiting callers are served in order with one sleep each and no polling.
 - **Slot first, then token.** The client waits for a free slot before taking a rate-limit token, so queued requests do not use up tokens while they wait.
+- **A 429 pauses the host, not just one request.** The server is telling *us* to slow down, so every task using the same `Client` waits; the pause is a deadline in the host's bucket, and a shorter pause never cuts a longer one.
+- **Only safe-to-copy requests are retried.** A request with a streaming body cannot be sent twice, so it is sent once and its answer returned as is.
 - **Hosts include the port.** `example.com:8080` and `example.com` are limited separately, like two servers.
 - **Tested two ways.** The limiter is tested with Tokio's paused clock (exact and instant); the client is tested against small local HTTP servers.
 
@@ -70,7 +93,7 @@ Share one `Client` or `RateLimiter` (in an `Arc`) between every task that calls 
 
 - [x] **M1** Per-host token bucket rate limiter
 - [x] **M2** HTTP client on top of `reqwest`, with a per-host concurrency limit
-- [ ] **M3** `429`/`503` handling: honour `Retry-After`, retry with backoff and jitter
+- [x] **M3** `429`/`503` handling: honour `Retry-After`, retry with backoff and jitter
 - [ ] **M4** Adaptive rate (AIMD): speed up slowly while requests succeed, slow down after a `429`
 - [ ] **M5** `tracing` logs, examples, docs, release
 
@@ -78,6 +101,7 @@ Share one `Client` or `RateLimiter` (in an `Arc`) between every task that calls 
 
 - One set of limits for all hosts; per-host limits are planned.
 - The client reads the whole response body before freeing the slot, so it is not meant for streaming very large downloads.
+- Retries resend the request as is, so be careful retrying non-idempotent requests (like a payment `POST`) against hosts that may have handled them before answering `503`.
 - If an `acquire` future is dropped while waiting, its reserved token is not returned.
 - Buckets for hosts you no longer call are kept in memory.
 

@@ -36,6 +36,8 @@
 
 mod bucket;
 mod client;
+mod retry;
 
 pub use bucket::{InvalidLimits, Limits, RateLimiter};
 pub use client::{Client, ClientBuilder, DEFAULT_CONCURRENCY, Error, Response};
+pub use retry::{BACKOFF_CAP, DEFAULT_BACKOFF_BASE, DEFAULT_MAX_RETRIES, DEFAULT_MAX_WAIT};
