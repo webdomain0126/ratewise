@@ -2,7 +2,7 @@
 
 A polite rate limiter for HTTP clients in Rust. Each host gets its own token bucket, and when the bucket is empty, `acquire` **waits** instead of failing.
 
-> Status: early (v0.1, milestone 4 of 5). Today: a per-host rate limiter, and an HTTP client with a per-host concurrency limit that retries `429`/`503` politely and can adapt its speed. The first release is next (see Roadmap).
+> Status: **v0.1.0 is released** and published on [crates.io](https://crates.io/crates/ratewise). Install: `cargo add ratewise`. It is a per-host rate limiter, and an HTTP client with a per-host concurrency limit that retries `429`/`503` politely and can adapt its speed. Docs: [docs.rs/ratewise](https://docs.rs/ratewise).
 
 ## How it works
 
@@ -118,7 +118,7 @@ Share one `Client` or `RateLimiter` (in an `Arc`) between every task that calls 
 - [x] **M2** HTTP client on top of `reqwest`, with a per-host concurrency limit
 - [x] **M3** `429`/`503` handling: honour `Retry-After`, retry with backoff and jitter
 - [x] **M4** Adaptive rate (AIMD): speed up slowly while requests succeed, slow down after a `429`
-- [ ] **M5** `tracing` logs, examples, docs, release
+- [x] **M5** `tracing` logs, examples, docs, release (v0.1.0)
 - [ ] **Later (v0.2)** Read `X-RateLimit-Remaining`-style headers to slow down *before* a `429`
 
 ## Limitations (today)
